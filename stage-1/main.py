@@ -1,4 +1,4 @@
-﻿from __future__ import annotations
+from __future__ import annotations
 
 import hashlib
 import json
@@ -1059,92 +1059,126 @@ def import_state(conn: sqlite3.Connection, body: dict[str, Any]) -> None:
     # Accept our own export format only
     if not isinstance(body, dict) or body.get("format") != "exposure-export-v1":
         raise ApiError(422, "validation_failed", "invalid import document")
-    # minimal validation
     required = {"format","meta","teams","deployments","feed_token","scanner_token","ops_token","tokens","token_history","releases","advisories","scans","changes","plans","freezes","acceptances","idempotency","request_log"}
+    missing = required - set(body.keys())
+    if missing:
+        raise ApiError(422, "validation_failed", f"missing field: {sorted(missing)[0]}")
     reject_unknown_keys(body, required)
-    # wipe
-    for table in ["idempotency","request_log","acceptances","freezes","plans","changes","scans","advisories","releases","deployments","tokens","token_history","teams","meta"]:
-        conn.execute(f"DELETE FROM {table}")
-    # meta
-    meta = body["meta"]
-    if not isinstance(meta, dict):
-        raise ApiError(422, "validation_failed", "invalid meta")
-    for k in ["highest_day","seq"]:
-        if k not in meta:
-            raise ApiError(422, "validation_failed", "missing meta")
-    for k,v in meta.items():
-        conn.execute("INSERT INTO meta(k,v) VALUES(?,?)", (str(k), str(v)))
-    # teams
-    teams = body["teams"]
-    if not isinstance(teams, list):
-        raise ApiError(422, "validation_failed", "invalid teams")
-    for t in teams:
-        if not isinstance(t, dict) or set(t.keys()) != {"team_id","token"}:
-            raise ApiError(422, "validation_failed", "invalid team")
-        conn.execute("INSERT INTO teams(team_id,token) VALUES(?,?)", (t["team_id"], t["token"]))
-    # tokens
-    tokens = body["tokens"]
-    if not isinstance(tokens, list):
-        raise ApiError(422, "validation_failed", "invalid tokens")
-    for t in tokens:
-        if not isinstance(t, dict) or set(t.keys()) != {"role","token","team_id"}:
-            raise ApiError(422, "validation_failed", "invalid token row")
-        conn.execute("INSERT INTO tokens(role,token,team_id) VALUES(?,?,?)", (t["role"], t["token"], t["team_id"]))
-    th = body["token_history"]
-    if not isinstance(th, list):
-        raise ApiError(422, "validation_failed", "invalid token_history")
-    for tok in th:
-        if not isinstance(tok, str):
+    try:
+        # wipe
+        for table in ["idempotency","request_log","acceptances","freezes","plans","changes","scans","advisories","releases","deployments","tokens","token_history","teams","meta"]:
+            conn.execute(f"DELETE FROM {table}")
+        # meta
+        meta = body["meta"]
+        if not isinstance(meta, dict):
+            raise ApiError(422, "validation_failed", "invalid meta")
+        for k in ["highest_day","seq"]:
+            if k not in meta:
+                raise ApiError(422, "validation_failed", "missing meta")
+        for k,v in meta.items():
+            conn.execute("INSERT INTO meta(k,v) VALUES(?,?)", (str(k), str(v)))
+        # teams
+        teams = body["teams"]
+        if not isinstance(teams, list):
+            raise ApiError(422, "validation_failed", "invalid teams")
+        for t in teams:
+            if not isinstance(t, dict) or set(t.keys()) != {"team_id","token"}:
+                raise ApiError(422, "validation_failed", "invalid team")
+            conn.execute("INSERT INTO teams(team_id,token) VALUES(?,?)", (t["team_id"], t["token"]))
+        # tokens
+        tokens = body["tokens"]
+        if not isinstance(tokens, list):
+            raise ApiError(422, "validation_failed", "invalid tokens")
+        for t in tokens:
+            if not isinstance(t, dict) or set(t.keys()) != {"role","token","team_id"}:
+                raise ApiError(422, "validation_failed", "invalid token row")
+            conn.execute("INSERT INTO tokens(role,token,team_id) VALUES(?,?,?)", (t["role"], t["token"], t["team_id"]))
+        th = body["token_history"]
+        if not isinstance(th, list):
             raise ApiError(422, "validation_failed", "invalid token_history")
-        conn.execute("INSERT OR IGNORE INTO token_history(token) VALUES(?)", (tok,))
-    # deployments
-    deps = body["deployments"]
-    if not isinstance(deps, list):
-        raise ApiError(422, "validation_failed", "invalid deployments")
-    for d in deps:
-        if not isinstance(d, dict):
-            raise ApiError(422, "validation_failed", "invalid deployment")
-        # accept full state
-        required_dep = {"deployment_id","team_id","criticality","windows","packages","last_scan_day"}
-        # allow base fields too
-        base_crit = d.get("base_criticality", d["criticality"])
-        base_windows = d.get("base_windows_json")
-        if base_windows is None:
-            base_windows = d.get("base_windows", d["windows"])
-        conn.execute(
-            "INSERT INTO deployments(deployment_id,team_id,base_criticality,base_windows_json,criticality,windows_json,packages_json,last_scan_day) VALUES(?,?,?,?,?,?,?,?)",
-            (
-                d["deployment_id"], d["team_id"], int(base_crit), jdump(base_windows) if not isinstance(base_windows, str) else base_windows,
-                int(d["criticality"]), jdump(d["windows"]) if not isinstance(d["windows"], str) else d["windows"],
-                jdump(d.get("packages", [])) if not isinstance(d.get("packages", []), str) else d.get("packages"),
-                d.get("last_scan_day"),
-            ),
-        )
-    # releases
-    for r in body["releases"]:
-        conn.execute(
-            "INSERT INTO releases(ecosystem,package,version,version_norm,day,yanked_day,requires_json) VALUES(?,?,?,?,?,?,?)",
-            (r.get("ecosystem","plain"), r["package"], r["version"], r.get("version_norm", normalize_version(r["version"])), int(r["day"]), r.get("yanked_day"), jdump(r.get("requires", []))),
-        )
-    for a in body["advisories"]:
-        conn.execute(
-            "INSERT INTO advisories(advisory_id,ecosystem,package,ranges_json,severity,likelihood,published_day,exploited_day,amended_day,withdrawn_day) VALUES(?,?,?,?,?,?,?,?,?,?)",
-            (a["advisory_id"], a.get("ecosystem","plain"), a["package"], jdump(a["ranges"]), int(a["severity"]), int(a["likelihood"]), int(a["published_day"]), a.get("exploited_day"), a.get("amended_day"), a.get("withdrawn_day")),
-        )
-    for srow in body["scans"]:
-        conn.execute("INSERT INTO scans(id,deployment_id,day,seq,packages_json) VALUES(?,?,?,?,?)", (srow.get("id"), srow["deployment_id"], int(srow["day"]), int(srow["seq"]), jdump(srow["packages"])))
-    for c in body["changes"]:
-        conn.execute("INSERT INTO changes(id,deployment_id,day,seq,criticality,windows_json) VALUES(?,?,?,?,?,?)", (c.get("id"), c["deployment_id"], int(c["day"]), int(c["seq"]), c.get("criticality"), None if c.get("windows") is None else jdump(c["windows"])))
-    for p in body["plans"]:
-        conn.execute("INSERT INTO plans(day,slots,upgrades_json) VALUES(?,?,?)", (int(p["day"]), int(p["slots"]), jdump(p["upgrades"])))
-    for f in body["freezes"]:
-        conn.execute("INSERT INTO freezes(id,deployment_id,from_day,until_day,day) VALUES(?,?,?,?,?)", (f.get("id"), f["deployment_id"], int(f["from_day"]), int(f["until_day"]), int(f["day"])))
-    for a in body["acceptances"]:
-        conn.execute("INSERT INTO acceptances(id,deployment_id,advisory_id,from_day,until_day,day) VALUES(?,?,?,?,?,?)", (a.get("id"), a["deployment_id"], a["advisory_id"], int(a["from_day"]), int(a["until_day"]), int(a["day"])))
-    for i in body["idempotency"]:
-        conn.execute("INSERT INTO idempotency(caller,idem_key,method,path,body_hash,status,response_json,created_seq) VALUES(?,?,?,?,?,?,?,?)", (i["caller"], i["idem_key"], i["method"], i["path"], i["body_hash"], int(i["status"]), jdump(i["response_json"]), int(i["created_seq"])))
-    for r in body["request_log"]:
-        conn.execute("INSERT INTO request_log(seq,day,kind,payload_json) VALUES(?,?,?,?)", (int(r["seq"]), r.get("day"), r["kind"], jdump(r["payload"])))
+        for tok in th:
+            if not isinstance(tok, str):
+                raise ApiError(422, "validation_failed", "invalid token_history")
+            conn.execute("INSERT OR IGNORE INTO token_history(token) VALUES(?)", (tok,))
+        # deployments
+        deps = body["deployments"]
+        if not isinstance(deps, list):
+            raise ApiError(422, "validation_failed", "invalid deployments")
+        for d in deps:
+            if not isinstance(d, dict):
+                raise ApiError(422, "validation_failed", "invalid deployment")
+            for k in ("deployment_id","team_id","criticality","windows","packages","last_scan_day"):
+                if k not in d:
+                    raise ApiError(422, "validation_failed", f"invalid deployment: missing {k}")
+            base_crit = d.get("base_criticality", d["criticality"])
+            base_windows = d.get("base_windows_json")
+            if base_windows is None:
+                base_windows = d.get("base_windows", d["windows"])
+            conn.execute(
+                "INSERT INTO deployments(deployment_id,team_id,base_criticality,base_windows_json,criticality,windows_json,packages_json,last_scan_day) VALUES(?,?,?,?,?,?,?,?)",
+                (
+                    d["deployment_id"], d["team_id"], int(base_crit), jdump(base_windows) if not isinstance(base_windows, str) else base_windows,
+                    int(d["criticality"]), jdump(d["windows"]) if not isinstance(d["windows"], str) else d["windows"],
+                    jdump(d.get("packages", [])) if not isinstance(d.get("packages", []), str) else d.get("packages"),
+                    d.get("last_scan_day"),
+                ),
+            )
+        # releases
+        releases = body["releases"]
+        if not isinstance(releases, list):
+            raise ApiError(422, "validation_failed", "invalid releases")
+        for r in releases:
+            if not isinstance(r, dict) or not {"package","version","day"}.issubset(r.keys()):
+                raise ApiError(422, "validation_failed", "invalid release")
+            conn.execute(
+                "INSERT INTO releases(ecosystem,package,version,version_norm,day,yanked_day,requires_json) VALUES(?,?,?,?,?,?,?)",
+                (r.get("ecosystem","plain"), r["package"], r["version"], r.get("version_norm", normalize_version(r["version"])), int(r["day"]), r.get("yanked_day"), jdump(r.get("requires", []))),
+            )
+        advisories = body["advisories"]
+        if not isinstance(advisories, list):
+            raise ApiError(422, "validation_failed", "invalid advisories")
+        for a in advisories:
+            if not isinstance(a, dict) or not {"advisory_id","package","ranges","severity","likelihood","published_day"}.issubset(a.keys()):
+                raise ApiError(422, "validation_failed", "invalid advisory")
+            conn.execute(
+                "INSERT INTO advisories(advisory_id,ecosystem,package,ranges_json,severity,likelihood,published_day,exploited_day,amended_day,withdrawn_day) VALUES(?,?,?,?,?,?,?,?,?,?)",
+                (a["advisory_id"], a.get("ecosystem","plain"), a["package"], jdump(a["ranges"]), int(a["severity"]), int(a["likelihood"]), int(a["published_day"]), a.get("exploited_day"), a.get("amended_day"), a.get("withdrawn_day")),
+            )
+        for lst_name in ("scans","changes","plans","freezes","acceptances","idempotency","request_log"):
+            if not isinstance(body[lst_name], list):
+                raise ApiError(422, "validation_failed", f"invalid {lst_name}")
+        for srow in body["scans"]:
+            if not isinstance(srow, dict) or not {"deployment_id","day","seq","packages"}.issubset(srow.keys()):
+                raise ApiError(422, "validation_failed", "invalid scan")
+            conn.execute("INSERT INTO scans(id,deployment_id,day,seq,packages_json) VALUES(?,?,?,?,?)", (srow.get("id"), srow["deployment_id"], int(srow["day"]), int(srow["seq"]), jdump(srow["packages"])))
+        for c in body["changes"]:
+            if not isinstance(c, dict) or not {"deployment_id","day","seq"}.issubset(c.keys()):
+                raise ApiError(422, "validation_failed", "invalid change")
+            conn.execute("INSERT INTO changes(id,deployment_id,day,seq,criticality,windows_json) VALUES(?,?,?,?,?,?)", (c.get("id"), c["deployment_id"], int(c["day"]), int(c["seq"]), c.get("criticality"), None if c.get("windows") is None else jdump(c["windows"])))
+        for p in body["plans"]:
+            if not isinstance(p, dict) or not {"day","slots","upgrades"}.issubset(p.keys()):
+                raise ApiError(422, "validation_failed", "invalid plan")
+            conn.execute("INSERT INTO plans(day,slots,upgrades_json) VALUES(?,?,?)", (int(p["day"]), int(p["slots"]), jdump(p["upgrades"])))
+        for f in body["freezes"]:
+            if not isinstance(f, dict) or not {"deployment_id","from_day","until_day","day"}.issubset(f.keys()):
+                raise ApiError(422, "validation_failed", "invalid freeze")
+            conn.execute("INSERT INTO freezes(id,deployment_id,from_day,until_day,day) VALUES(?,?,?,?,?)", (f.get("id"), f["deployment_id"], int(f["from_day"]), int(f["until_day"]), int(f["day"])))
+        for a in body["acceptances"]:
+            if not isinstance(a, dict) or not {"deployment_id","advisory_id","from_day","until_day","day"}.issubset(a.keys()):
+                raise ApiError(422, "validation_failed", "invalid acceptance")
+            conn.execute("INSERT INTO acceptances(id,deployment_id,advisory_id,from_day,until_day,day) VALUES(?,?,?,?,?,?)", (a.get("id"), a["deployment_id"], a["advisory_id"], int(a["from_day"]), int(a["until_day"]), int(a["day"])))
+        for i in body["idempotency"]:
+            if not isinstance(i, dict) or not {"caller","idem_key","method","path","body_hash","status","response_json","created_seq"}.issubset(i.keys()):
+                raise ApiError(422, "validation_failed", "invalid idempotency row")
+            conn.execute("INSERT INTO idempotency(caller,idem_key,method,path,body_hash,status,response_json,created_seq) VALUES(?,?,?,?,?,?,?,?)", (i["caller"], i["idem_key"], i["method"], i["path"], i["body_hash"], int(i["status"]), jdump(i["response_json"]), int(i["created_seq"])))
+        for r in body["request_log"]:
+            if not isinstance(r, dict) or not {"seq","kind","payload"}.issubset(r.keys()):
+                raise ApiError(422, "validation_failed", "invalid request_log row")
+            conn.execute("INSERT INTO request_log(seq,day,kind,payload_json) VALUES(?,?,?,?)", (int(r["seq"]), r.get("day"), r["kind"], jdump(r["payload"])))
+    except ApiError:
+        raise
+    except (KeyError, TypeError, ValueError, sqlite3.Error, json.JSONDecodeError):
+        raise ApiError(422, "validation_failed", "invalid import document")
 
 @app.post("/_test/import")
 async def test_import(request: Request):
@@ -1154,7 +1188,9 @@ async def test_import(request: Request):
     probe.row_factory = sqlite3.Row
     probe.executescript(SCHEMA)
     try:
+        probe.execute("BEGIN")
         import_state(probe, body)
+        probe.execute("ROLLBACK")
     finally:
         probe.close()
     with write_tx() as conn:
